@@ -26,6 +26,8 @@ interface HistoryItem {
 }
 
 const HISTORY_PATH = 'internal/dashboard/change_history';
+// Longest a write is expected to take to become searchable on every shard copy
+const HISTORY_SEARCHABLE_TIMEOUT = 30_000;
 
 apiTest.describe('dashboard change history - list', { tag: tags.stateful.classic }, () => {
   const runId = randomUUID();
@@ -52,10 +54,7 @@ apiTest.describe('dashboard change history - list', { tag: tags.stateful.classic
       expect(saved).toHaveStatusCode(index === 0 ? 201 : 200);
     }
 
-    // History events are written without waiting for a refresh, so wait until they are searchable
-    await expect
-      .poll(async () => (await listHistory(apiClient)).body.total, { timeout: 30_000 })
-      .toBe(titles.length);
+    await listCompleteHistory(apiClient);
   });
 
   apiTest.afterAll(async ({ apiServices }) => {
@@ -71,10 +70,30 @@ apiTest.describe('dashboard change history - list', { tag: tags.stateful.classic
   const listHistory = async (apiClient: ApiClient, query = '') =>
     apiClient.get(`s/${spaceId}/${HISTORY_PATH}/${dashboardId}${query}`, await requestOptions());
 
+  /**
+   * Reads the history until the whole list is searchable. Events are indexed without waiting for
+   * a refresh, and on a deployment with replicas a search can hit a shard copy that has not
+   * refreshed yet, so a single read can come back short even after a longer one succeeded.
+   */
+  const listCompleteHistory = async (apiClient: ApiClient, query = '') => {
+    // assigned by the first poll, which runs before the assertion resolves
+    let response!: Awaited<ReturnType<typeof listHistory>>;
+    await expect
+      .poll(
+        async () => {
+          response = await listHistory(apiClient, query);
+          return response.body.total;
+        },
+        { timeout: HISTORY_SEARCHABLE_TIMEOUT }
+      )
+      .toBe(titles.length);
+    return response;
+  };
+
   apiTest(
     'lists every version, newest first, with the current one flagged',
     async ({ apiClient }) => {
-      const response = await listHistory(apiClient);
+      const response = await listCompleteHistory(apiClient);
       expect(response).toHaveStatusCode(200);
 
       const { total, items } = response.body as { total: number; items: HistoryItem[] };
@@ -96,10 +115,10 @@ apiTest.describe('dashboard change history - list', { tag: tags.stateful.classic
   );
 
   apiTest('pages through history with page and per_page', async ({ apiClient }) => {
-    const first = await listHistory(apiClient, '?page=1&per_page=2');
-    const second = await listHistory(apiClient, '?page=2&per_page=2');
-    const last = await listHistory(apiClient, '?page=3&per_page=2');
-    const beyond = await listHistory(apiClient, '?page=4&per_page=2');
+    const first = await listCompleteHistory(apiClient, '?page=1&per_page=2');
+    const second = await listCompleteHistory(apiClient, '?page=2&per_page=2');
+    const last = await listCompleteHistory(apiClient, '?page=3&per_page=2');
+    const beyond = await listCompleteHistory(apiClient, '?page=4&per_page=2');
 
     for (const response of [first, second, last, beyond]) {
       expect(response).toHaveStatusCode(200);
